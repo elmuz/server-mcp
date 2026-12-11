@@ -7,24 +7,29 @@ from server_management_lib.redaction import REDACTED_VALUE, redact_env_content
 
 class TestRedactEnvContent:
     def test_values_are_masked(self):
-        text = "DB_PASSWORD=hunter2\nAPI_TOKEN=abc123\n"
+        text = "DB_PASSWORD=hunter2\nAPI_TOKEN=abc123\nTZ=Europe/Rome\n"
 
         result = redact_env_content(text)
 
         assert "hunter2" not in result
         assert "abc123" not in result
-        assert result == f"DB_PASSWORD={REDACTED_VALUE}\nAPI_TOKEN={REDACTED_VALUE}\n"
+        assert result == (
+            f"DB_PASSWORD={REDACTED_VALUE}\nAPI_TOKEN={REDACTED_VALUE}\n"
+            "TZ=Europe/Rome\n"
+        )
 
-    def test_keys_comments_and_blank_lines_are_preserved(self):
-        text = "# compose stack\n\nDB_HOST=db\nexport DB_NAME=app # inline\n"
+    def test_keys_benign_values_comments_and_blank_lines_are_preserved(self):
+        text = (
+            "# compose stack\n\nDB_HOST=db\nexport DB_NAME=app # inline\n"
+            "DB_PASSWORD=hunter2\n"
+        )
 
         result = redact_env_content(text)
 
-        assert result.splitlines()[:2] == ["# compose stack", ""]
-        assert "DB_HOST=" in result
-        assert "db\n" not in result
-        assert "export DB_NAME=" in result
-        assert "app # inline" not in result
+        assert result == (
+            "# compose stack\n\nDB_HOST=db\nexport DB_NAME=app # inline\n"
+            "DB_PASSWORD=***\n"
+        )
 
     def test_commented_credentials_are_masked(self):
         text = "# compose stack\n# API_TOKEN=commented-secret\nDB_HOST=db\n"
@@ -34,15 +39,24 @@ class TestRedactEnvContent:
         assert "# compose stack" in result
         assert "# API_TOKEN=***" in result
         assert "commented-secret" not in result
-        assert "DB_HOST=***" in result
+        assert "DB_HOST=db" in result
 
-    def test_quoted_and_spaced_values_are_masked(self):
-        text = 'A="secret value"\nB = spaced\nC=\n'
+    def test_inline_comment_secret_is_masked_benign_value_kept(self):
+        text = "TZ=Europe/Rome # DB_PASSWORD=hunter2\n"
 
         result = redact_env_content(text)
 
-        assert (
-            result == f"A={REDACTED_VALUE}\nB = {REDACTED_VALUE}\nC={REDACTED_VALUE}\n"
+        assert result == "TZ=Europe/Rome # DB_PASSWORD=***\n"
+        assert "hunter2" not in result
+
+    def test_quoted_and_spaced_values_are_masked(self):
+        text = 'API_KEY="secret value"\nDB_PASSWORD = spaced\nAUTH_SECRET=\n'
+
+        result = redact_env_content(text)
+
+        assert result == (
+            f"API_KEY={REDACTED_VALUE}\nDB_PASSWORD = {REDACTED_VALUE}\n"
+            f"AUTH_SECRET={REDACTED_VALUE}\n"
         )
 
     def test_unrecognized_lines_are_masked(self):
@@ -61,8 +75,8 @@ class TestRedactEnvContent:
         assert result.splitlines() == [f"PRIVATE_KEY={REDACTED_VALUE}", "***", "***"]
 
     def test_trailing_newline_is_reported_consistently(self):
-        assert redact_env_content("A=1").endswith("A=***")
-        assert redact_env_content("A=1\n").endswith("A=***\n")
+        assert redact_env_content("TOKEN=1").endswith("TOKEN=***")
+        assert redact_env_content("TOKEN=1\n").endswith("TOKEN=***\n")
 
     def test_empty_input(self):
         assert redact_env_content("") == ""
@@ -237,6 +251,26 @@ class TestRedactSecrets:
         text = "# description: |\n#   ordinary text\n"
 
         assert redact_secrets(text) == text
+
+    def test_ordinary_comment_after_sensitive_block_scalar_stays_readable(self):
+        """A plain scalar ends at a top-level comment; the comment is not masked.
+
+        Regression in ``31b6415``: the comment marker was counted as content,
+        so a comment right after a sensitive scalar was treated as a value line.
+        """
+        from server_management_lib.redaction import redact_secrets
+
+        text = "api_token: |\n  s3cr3t-value\n# rotate quarterly\nname: bob\n"
+
+        result = redact_secrets(text)
+
+        assert "s3cr3t-value" not in result
+        assert result.splitlines() == [
+            f"api_token: {REDACTED_VALUE}",
+            REDACTED_VALUE,
+            "# rotate quarterly",
+            "name: bob",
+        ]
 
     def test_non_secret_block_scalar_is_preserved(self):
         from server_management_lib.redaction import redact_secrets

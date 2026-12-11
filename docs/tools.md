@@ -352,7 +352,9 @@ directory or add its name to `security.allowed_containers`.
   `DB_PASSWORD=***`, `JWT_SECRET=***`, `API_KEY=***`) while benign settings such as `TZ` and
   `DB_HOST` stay readable; non-assignment lines are still masked and `data.redacted_keys`
   lists the keys that were changed. A commented-out credential such as
-  `# API_TOKEN=...` is masked too, while ordinary comments stay readable. Private keys,
+  `# API_TOKEN=...` is masked too, while ordinary comments stay readable, and a secret in
+  a trailing comment is masked without hiding the benign value
+  (`TZ=Europe/Rome # DB_PASSWORD=***`). Private keys,
   credential stores and secret-named paths are refused with a specific sensitive-file
   error. Matching is per path component and extension, so `monkey.txt` and
   `tokenizer.json` are readable.
@@ -363,6 +365,8 @@ directory or add its name to `security.allowed_containers`.
   bodies are checked as well, and YAML block scalars such as `api_token: |` have their
   indented value lines masked entirely. A header with a trailing comment and a
   commented-out header (`# api_token: |`) both keep their value lines in scope, so a
-  disabled credential cannot leak through a comment.
+  disabled credential cannot leak through a comment. An ordinary comment at or left of
+  the header's key column ends the scalar and stays readable, so `# rotate quarterly`
+  after `api_token: |` is not masked.
   `get_host_service_status` and `get_host_service_logs` apply the same redaction because
   `systemctl status --full` and journal tails can contain command-line tokens.

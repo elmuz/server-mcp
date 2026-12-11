@@ -34,6 +34,16 @@ versioning.
   (`# api_token: |`). Both previously masked the key line but returned the indented
   value lines, so a disabled credential stayed readable. Non-secret and commented-out
   ordinary block scalars are still preserved.
+- A plain comment that follows a sensitive block scalar is no longer swallowed as a
+  value line. The commented-header column rule made `# rotate quarterly` come back as
+  `# ***`; a plain scalar now ends at a comment at or left of its key column, while a
+  commented-out scalar still owns its commented value lines. This restores the promise
+  that ordinary comments stay readable.
+- `.env` redaction now masks a secret in a trailing comment without hiding the benign
+  assignment (`TZ=Europe/Rome # DB_PASSWORD=***`), and the public `redact_env_content`
+  helper masks only credential keys, matching the `get_service_file` path so benign
+  settings such as `TZ` stay readable. The `.env` reader redacts the whole file in one
+  pass, so it also follows a commented-out block scalar.
 
 ## [0.6.0] - 2026-11-06
 

@@ -2,8 +2,9 @@
 Redaction helpers for file contents returned to the model.
 
 ``.env`` files are useful for debugging a compose stack, but their values are
-secrets. :func:`redact_env_content` keeps the keys, comments and structure so
-the file stays readable while every assignment value is masked.
+secrets. The redactors keep keys, benign settings and ordinary comments readable
+while masking recognized secret values, including secrets inside comments and
+the bodies of sensitive YAML block scalars.
 """
 
 import re
@@ -19,24 +20,22 @@ _ASSIGNMENT_PATTERN = re.compile(
 
 
 def redact_env_content(text: str) -> str:
-    """Mask every assignment value in a dotenv file (strict variant).
+    """Mask secret values in a dotenv file while keeping structure readable.
 
-    Comments and blank lines are kept, but a recognized credential inside a
-    comment (``# API_TOKEN=...``) is masked. Recognized assignments keep their
-    key and separator (``KEY=***``). Any other non-empty line is treated as a
-    value or a continuation of one (for example a multi-line quoted secret) and
-    is masked entirely, so no value text can leak. A trailing newline in the
-    input is preserved.
-
-    This is the stricter whole-file variant. The MCP server uses
-    :func:`redact_secrets` for ``.env`` reads so benign keys stay readable;
-    this function remains public for callers that want every value masked.
+    Only keys that name a credential are masked (``DB_PASSWORD=***``); benign
+    assignments such as ``TZ=Europe/Rome`` stay readable. Commented credential
+    assignments (``# DB_PASSWORD=***``) and a secret in a trailing comment
+    (``TZ=Europe/Rome # DB_PASSWORD=***``) are masked too, while ordinary
+    comments and blank lines stay verbatim. Any other non-assignment line is
+    treated as a value or a continuation of one (for example a multi-line
+    quoted secret) and is masked entirely, so no value text can leak. A
+    trailing newline in the input is preserved.
 
     Args:
         text: Raw file contents.
 
     Returns:
-        The contents with every assignment value replaced by ``***``.
+        The contents with recognized secret values replaced by ``***``.
     """
     if not text:
         return text
@@ -47,7 +46,7 @@ def redact_env_content(text: str) -> str:
         if not stripped:
             lines.append(line)
             continue
-        if stripped.startswith("#"):
+        if stripped.startswith(("#", ";", "//")):
             lines.append(_redact_line(line))
             continue
 
@@ -56,9 +55,18 @@ def redact_env_content(text: str) -> str:
             lines.append(REDACTED_VALUE)
             continue
 
+        if _is_sensitive_key(match.group("key")):
+            lines.append(
+                f"{match.group('prefix')}{match.group('key')}"
+                f"{match.group('sep')}{REDACTED_VALUE}"
+            )
+            continue
+
+        # A benign assignment stays readable, but a secret in its trailing
+        # comment is still masked.
         lines.append(
             f"{match.group('prefix')}{match.group('key')}"
-            f"{match.group('sep')}{REDACTED_VALUE}"
+            f"{match.group('sep')}{_redact_inline_comment(match.group('value'))}"
         )
 
     redacted = "\n".join(lines)
@@ -138,6 +146,20 @@ _URL_PASSWORD = re.compile(
 # A comment line. The marker is kept so the comment stays recognizable while
 # its body is still checked for credentials.
 _COMMENT_LINE = re.compile(r"^(?P<indent>\s*)(?P<marker>#|;|//)(?P<body>.*)$")
+
+
+def _redact_inline_comment(value: str) -> str:
+    """Redact a secret in a trailing ``#`` comment, keeping the value.
+
+    ``TZ=Europe/Rome # DB_PASSWORD=hunter2`` keeps the benign assignment and
+    masks the credential in the comment. Values without a comment are returned
+    unchanged.
+    """
+    marker = value.find("#")
+    if marker == -1:
+        return value
+    return f"{value[:marker]}#{_redact_content(value[marker + 1 :])}"
+
 
 # YAML block scalar header (``key: |``, ``key: >-``, ``key: |2``). The value
 # lives on the following, more-indented lines, so the header alone is not
@@ -224,7 +246,9 @@ def _redact_content(line: str) -> str:
 # A block-scalar header can itself be commented out, so a credential that was
 # disabled in the file (``# api_token: |``) still owns the value lines below it.
 # The header's key column is measured after the comment marker, and a value line
-# is part of the scalar when its own content starts further right.
+# is part of the scalar when its own indentation starts further right. A plain
+# scalar uses raw indentation: an ordinary comment at or left of the key column
+# ends the scalar and stays readable.
 def _content_column(line: str) -> int:
     """Return the column where the line's content starts, ignoring a comment marker."""
     comment = _COMMENT_LINE.match(line)
@@ -239,11 +263,11 @@ def _content_column(line: str) -> int:
     )
 
 
-def _block_scalar_header(line: str) -> tuple[int, str] | None:
-    """Return ``(key column, key)`` when the line opens a block scalar."""
+def _block_scalar_header(line: str) -> tuple[int, str, bool] | None:
+    """Return ``(key column, key, commented)`` when the line opens a block scalar."""
     header = _BLOCK_SCALAR.match(line)
     if header is not None:
-        return len(header.group("indent")), header.group("key")
+        return len(header.group("indent")), header.group("key"), False
 
     comment = _COMMENT_LINE.match(line)
     if comment is None:
@@ -252,7 +276,20 @@ def _block_scalar_header(line: str) -> tuple[int, str] | None:
     if header is None:
         return None
     marker_end = len(comment.group("indent")) + len(comment.group("marker"))
-    return marker_end + len(header.group("indent")), header.group("key")
+    return marker_end + len(header.group("indent")), header.group("key"), True
+
+
+def _inside_block(line: str, block_indent: int, commented: bool) -> bool:
+    """Return True when ``line`` still belongs to the open block scalar.
+
+    The value lines of a commented-out scalar are themselves comments, so
+    their content column (measured after the marker) decides. A plain scalar
+    uses raw indentation, so an ordinary comment at or left of the key column
+    ends the scalar instead of being masked.
+    """
+    if commented:
+        return _content_column(line) > block_indent
+    return len(line) - len(line.lstrip()) > block_indent
 
 
 # A masked value line inside a commented-out scalar keeps its marker and
@@ -300,7 +337,8 @@ def redact_secrets(text: str) -> str:
     block scalars (``api_token: |``) are followed onto their indented value
     lines, which are masked entirely; a trailing comment on the header and a
     commented-out header (``# api_token: |``) both keep the value lines in
-    scope. Unknown formats are handled
+    scope. An ordinary comment at or left of the header's key column ends the
+    scalar and stays readable. Unknown formats are handled
     conservatively: a sensitive key followed by a block-scalar indicator masks
     the indented lines even when the surrounding syntax is not YAML.
 
@@ -319,23 +357,26 @@ def redact_secrets(text: str) -> str:
 
     lines: list[str] = []
     block_indent: int | None = None
+    block_commented = False
     for line in text.splitlines():
         if block_indent is not None:
             if not line.strip():
                 # Blank lines are part of the scalar but carry no secret.
                 lines.append(line)
                 continue
-            if _content_column(line) > block_indent:
+            if _inside_block(line, block_indent, block_commented):
                 lines.append(_masked_block_value(line))
                 continue
             # Dedented: the block scalar ended before this line.
             block_indent = None
+            block_commented = False
 
         lines.append(_redact_line(line))
 
         header = _block_scalar_header(line)
         if header is not None and _is_sensitive_key(header[1]):
             block_indent = header[0]
+            block_commented = header[2]
 
     redacted = "\n".join(lines)
     if text.endswith("\n"):

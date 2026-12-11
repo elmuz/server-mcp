@@ -1553,6 +1553,16 @@ maintainability and supply-chain polish. None of these is a known wrong tool res
       `test_block_scalar_header_with_trailing_comment_is_masked`,
       `test_commented_out_block_scalar_secret_is_masked`, and the non-secret comment case
       that must stay readable.
+- [x] **Follow-up (2026-12-11).** A plain comment that followed a sensitive block scalar
+      was swallowed as a value line (`# rotate quarterly` became `# ***`) because the
+      commented-header column rule was applied to every scalar. A plain scalar now ends
+      at a comment at or left of its key column, while a commented-out scalar still owns
+      its commented value lines. The dotenv helpers also mask a secret in a trailing
+      comment without hiding the benign assignment, and `redact_env_content` masks only
+      credential keys so benign settings stay readable. Tests:
+      `test_ordinary_comment_after_sensitive_block_scalar_stays_readable`,
+      `test_inline_comment_secret_is_masked_benign_value_kept`, and the app-level
+      `test_env_redaction_masks_inline_comment_secret`.
 
 #### R5 P1 — authenticate SSH host keys at bootstrap
 

@@ -575,6 +575,29 @@ class TestHandoverRoutingAndActions:
         assert "TZ=Europe/Rome" in response.text
         assert response.data["redacted_keys"] == ["API_TOKEN"]
 
+    def test_env_redaction_masks_inline_comment_secret(self, patched):
+        patched.read_remote_file.return_value = "TZ=Europe/Rome # DB_PASSWORD=hunter2\n"
+        tool = server.mcp._tool_manager.get_tool("get_service_file")
+
+        response = asyncio.run(tool.fn(service="app", file_path=".env"))
+
+        assert "TZ=Europe/Rome # DB_PASSWORD=***" in response.text
+        assert "hunter2" not in response.text
+        assert response.data["redacted_keys"] == ["DB_PASSWORD"]
+
+    def test_env_redaction_follows_commented_block_scalar(self, patched):
+        patched.read_remote_file.return_value = (
+            "# api_token: |\n#   s3cr3t-value\n# name: visible\n"
+        )
+        tool = server.mcp._tool_manager.get_tool("get_service_file")
+
+        response = asyncio.run(tool.fn(service="app", file_path=".env"))
+
+        assert "# api_token: ***" in response.text
+        assert "#   ***" in response.text
+        assert "# name: visible" in response.text
+        assert "s3cr3t-value" not in response.text
+
 
 class TestJournalTimeNormalization:
     """journalctl wants relative windows with a leading minus."""

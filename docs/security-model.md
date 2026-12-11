@@ -136,7 +136,8 @@ Credential values are masked by key name (for example `DB_PASSWORD=***`,
 `JWT_SECRET=***`, `API_KEY=***`) while benign settings such as `TZ` and `DB_HOST` stay
 readable; non-assignment lines are still masked and `data.redacted_keys` lists the keys
 that changed. Keys, comments and blank lines are preserved, but a commented-out
-credential such as `# API_TOKEN=...` is still masked.
+credential such as `# API_TOKEN=...` is still masked. A secret in a trailing comment is
+masked without hiding the benign value (`TZ=Europe/Rome # DB_PASSWORD=***`).
 
 Redaction does not stop at dotenv files. Other readable service files pass through a
 general key/value redactor before they are returned: YAML, JSON, INI and command-line
@@ -151,7 +152,9 @@ credential is masked while ordinary comments stay readable. YAML block scalars s
 the same conservative rule applies to an unknown format that uses a block-scalar
 indicator after a sensitive key. A header may carry a trailing comment, and a
 commented-out header (`# api_token: |`) still owns the value lines below it, so a
-disabled credential cannot leak through a comment marker.
+disabled credential cannot leak through a comment marker. An ordinary comment at or
+left of the header's key column ends the scalar and stays readable (`# rotate
+quarterly` is not a value line).
 `systemctl status` and `journalctl -u` output is passed through the same redactor, because
 `--full` command lines and journal tails can contain tokens.
 

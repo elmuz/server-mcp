@@ -133,6 +133,9 @@ _ENV_ASSIGNMENT_PATTERN = re.compile(
     r"^\s*(?:export\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)\s*="
 )
 
+# ``KEY=`` anywhere on a line, used to report the keys a redaction pass masked.
+_ENV_KEY_VALUE_PATTERN = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)\s*=")
+
 # Docker accepts a bare Go duration (``2h``, ``1h30m``); journalctl wants the
 # same duration with a leading minus. RFC3339 timestamps and dates are passed
 # through unchanged.
@@ -388,41 +391,52 @@ def _file_logs_hint(service: str | None) -> str:
     )
 
 
+def _masked_env_keys(original: str, redacted: str) -> list[str]:
+    """Return the assignment keys whose value disappeared during redaction."""
+    keys: list[str] = []
+    for match in _ENV_KEY_VALUE_PATTERN.finditer(original):
+        value = original[match.end() :].split("#", 1)[0].strip()
+        if value and value not in redacted:
+            keys.append(match.group("key"))
+    return keys
+
+
 def _redact_env_file(content: str) -> tuple[str, list[str]]:
     """Mask credential values in a dotenv file and keep benign keys readable.
 
     :func:`redact_secrets` understands key names such as ``DB_PASSWORD``,
     ``JWT_SECRET`` and ``API_KEY`` while leaving ordinary configuration
-    (``DB_HOST``, ``TZ``) visible. A non-assignment line is still masked, so a
+    (``DB_HOST``, ``TZ``) visible. The whole file is redacted in one pass so a
+    sensitive block scalar owns its indented and commented value lines. A
+    non-assignment line the redactor leaves readable is still masked, so a
     quoted multi-line secret cannot leak through a continuation line.
     """
+    original_lines = content.splitlines()
+    redacted_lines = redact_secrets(content).splitlines()
     lines: list[str] = []
     redacted_keys: list[str] = []
-    for line in content.splitlines():
+    for index, line in enumerate(original_lines):
+        redacted = redacted_lines[index] if index < len(redacted_lines) else line
         stripped = line.lstrip()
         if not stripped:
             lines.append(line)
             continue
-        if stripped.startswith("#"):
+        if stripped.startswith(("#", ";", "//")):
             # A commented-out credential is still a credential. Keep the
             # comment readable but mask a recognized assignment inside it.
-            redacted = redact_secrets(line)
-            if redacted != line:
-                match = _ENV_ASSIGNMENT_PATTERN.match(stripped[1:].lstrip())
-                if match is not None:
-                    redacted_keys.append(match.group("key"))
             lines.append(redacted)
+            redacted_keys.extend(_masked_env_keys(line, redacted))
             continue
 
         match = _ENV_ASSIGNMENT_PATTERN.match(line)
         if match is None:
-            lines.append("***")
+            # A block-scalar or multi-line continuation keeps whatever the
+            # redactor masked; a line it did not recognize is masked entirely.
+            lines.append(redacted if redacted != line else "***")
             continue
 
-        redacted = redact_secrets(line)
-        if redacted != line:
-            redacted_keys.append(match.group("key"))
         lines.append(redacted)
+        redacted_keys.extend(_masked_env_keys(line, redacted))
 
     redacted = "\n".join(lines)
     if content.endswith("\n"):
