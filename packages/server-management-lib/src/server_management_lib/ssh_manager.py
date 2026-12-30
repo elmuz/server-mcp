@@ -210,6 +210,24 @@ class SSHManager(ExecutorBase):
 
         return kwargs
 
+    def _is_connection_closed(self) -> bool:
+        """Return True when there is no usable connection object."""
+        connection = self.connection
+        if connection is None:
+            return True
+        is_closed = getattr(connection, "is_closed", None)
+        if not callable(is_closed):
+            return False
+        try:
+            result = is_closed()
+            if asyncio.iscoroutine(result):
+                # Test doubles may expose an AsyncMock for is_closed.
+                result.close()
+                return False
+            return result is True
+        except Exception:
+            return True
+
     async def connect(self) -> None:
         """Establish SSH connection to the remote server.
 
@@ -220,8 +238,14 @@ class SSHManager(ExecutorBase):
         connect reuses the connection instead of opening another.
         """
         async with self._connect_lock:
-            if self._connected and self.connection is not None:
+            if self._connected and not self._is_connection_closed():
                 return
+            # The peer closed an idle connection (or a proxy dropped it): the
+            # cached object looks connected but every operation fails. Discard
+            # it so the reconnect below opens a fresh session.
+            if self.connection is not None and self._is_connection_closed():
+                self.connection = None
+                self._connected = False
 
             kwargs = self.build_connect_kwargs()
             host = kwargs["host"]
@@ -272,7 +296,7 @@ class SSHManager(ExecutorBase):
             self.audit.log("command_blocked", command=command)
             return "❌ Security violation: Command blocked by security policy"
 
-        if not self._connected or not self.connection:
+        if not self._connected or self._is_connection_closed():
             await self.connect()
 
         if self.connection is None:
@@ -334,6 +358,12 @@ class SSHManager(ExecutorBase):
             self.audit.log("command_connection_lost", command=command, error=str(e))
             return f"❌ SSH connection lost: {e}"
         except asyncssh.Error as e:
+            # A closed connection can surface as a generic asyncssh.Error
+            # ("SSH connection closed") rather than ConnectionLost. Reset it so
+            # the next call reconnects instead of failing forever.
+            if self._is_connection_closed():
+                self.connection = None
+                self._connected = False
             self.audit.log("command_error", command=command, error=str(e))
             return f"❌ SSH error: {e}"
         except TimeoutError:
@@ -348,7 +378,7 @@ class SSHManager(ExecutorBase):
     # ------------------------------------------------------------------
 
     async def _get_sftp(self) -> asyncssh.SFTPClient:
-        if not self._connected or not self.connection:
+        if not self._connected or self._is_connection_closed():
             await self.connect()
         if self.connection is None:
             raise RemoteFileError("SSH connection failed")

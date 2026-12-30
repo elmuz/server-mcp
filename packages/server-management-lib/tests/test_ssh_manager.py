@@ -636,6 +636,54 @@ class TestConnectionLifecycle:
 
         asyncio.run(run())
 
+    def test_closed_connection_is_replaced_on_connect(self, config, security):
+        """An idle-closed connection must not be reused forever."""
+
+        async def run():
+            manager = SSHManager(config, security)
+            manager._connected = True
+            stale = MagicMock()
+            stale.is_closed.return_value = True
+            manager.connection = stale
+            fresh = AsyncMock()
+
+            with patch(
+                "server_management_lib.ssh_manager.asyncssh.connect",
+                AsyncMock(return_value=fresh),
+            ) as connect:
+                await manager.connect()
+
+            connect.assert_awaited_once()
+            assert manager.connection is fresh
+            assert manager._connected is True
+
+        asyncio.run(run())
+
+    def test_command_reconnects_when_cached_connection_is_closed(
+        self, config, security
+    ):
+        async def run():
+            manager = SSHManager(config, security)
+            manager._connected = True
+            stale = MagicMock()
+            stale.is_closed.return_value = True
+            manager.connection = stale
+            fresh = AsyncMock()
+            fresh.is_closed.return_value = False
+            fresh.create_process.return_value = _fake_process("ok")
+
+            with patch(
+                "server_management_lib.ssh_manager.asyncssh.connect",
+                AsyncMock(return_value=fresh),
+            ) as connect:
+                result = await manager.execute_safe_command("echo ok")
+
+            connect.assert_awaited_once()
+            assert manager.connection is fresh
+            assert "ok" in result
+
+        asyncio.run(run())
+
     def test_disconnect_waits_closed(self, config, security):
         async def run():
             manager = SSHManager(config, security)
